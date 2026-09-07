@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "langchain-spraay"
-version = "0.2.0"
+version = "0.3.0"
 description = "LangChain tools for Spraay — multi-chain batch payments and x402 gateway for AI agents"
 readme = "README.md"
 license = {text = "MIT"}
@@ -38,7 +38,7 @@ classifiers = [
     "Topic :: Office/Business :: Financial",
 ]
 dependencies = [
-    "langchain-core>=0.2.0",
+    "langchain-core>=0.3.0",
     "pydantic>=2.0",
     "requests>=2.28.0",
 ]

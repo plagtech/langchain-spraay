@@ -96,4 +96,4 @@ def test_gateway_tool_run(mock_get):
 def test_version():
     """Test package version is set."""
     from langchain_spraay import __version__
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.3.0"

@@ -20,53 +20,127 @@ from pydantic import BaseModel, Field
 DEFAULT_CONTRACT_ADDRESS = "0x1646452F98E36A3c9Cfc3eDD8868221E207B5eEC"
 DEFAULT_RPC_URL = "https://mainnet.base.org"
 BASE_CHAIN_ID = 8453
+PROTOCOL_FEE_BPS = 30  # fallback only; live value read from feeBps()
+MAX_FEE_BPS = 500  # mirrors the contract's on-chain cap (5%)
+# ETH sentinel for sprayEqual
+ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
-SPRAAY_ABI = json.loads(
-    """[
+# SprayContract ABI (relevant functions only).
+# Copied verbatim from the verified source of
+# 0x1646452F98E36A3c9Cfc3eDD8868221E207B5eEC on Base (chain 8453), as
+# published on Sourcify. Do not hand-edit; regenerate from the verified ABI.
+SPRAAY_ABI = [
     {
+        "name": "sprayETH",
+        "type": "function",
         "inputs": [
-            {"internalType": "address[]", "name": "recipients", "type": "address[]"},
-            {"internalType": "uint256", "name": "amountPerRecipient", "type": "uint256"}
+            {
+                "name": "recipients",
+                "type": "tuple[]",
+                "components": [
+                    {
+                        "name": "recipient",
+                        "type": "address",
+                        "internalType": "address payable"
+                    },
+                    {
+                        "name": "amount",
+                        "type": "uint256",
+                        "internalType": "uint256"
+                    }
+                ],
+                "internalType": "struct SprayContract.Recipient[]"
+            }
         ],
-        "name": "batchSendETH",
         "outputs": [],
-        "stateMutability": "payable",
-        "type": "function"
+        "stateMutability": "payable"
     },
     {
+        "name": "sprayToken",
+        "type": "function",
         "inputs": [
-            {"internalType": "address", "name": "token", "type": "address"},
-            {"internalType": "address[]", "name": "recipients", "type": "address[]"},
-            {"internalType": "uint256", "name": "amountPerRecipient", "type": "uint256"}
+            {
+                "name": "token",
+                "type": "address",
+                "internalType": "address"
+            },
+            {
+                "name": "recipients",
+                "type": "tuple[]",
+                "components": [
+                    {
+                        "name": "recipient",
+                        "type": "address",
+                        "internalType": "address payable"
+                    },
+                    {
+                        "name": "amount",
+                        "type": "uint256",
+                        "internalType": "uint256"
+                    }
+                ],
+                "internalType": "struct SprayContract.Recipient[]"
+            }
         ],
-        "name": "batchSendToken",
         "outputs": [],
-        "stateMutability": "nonpayable",
-        "type": "function"
+        "stateMutability": "nonpayable"
     },
     {
+        "name": "sprayEqual",
+        "type": "function",
         "inputs": [
-            {"internalType": "address[]", "name": "recipients", "type": "address[]"},
-            {"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}
+            {
+                "name": "token",
+                "type": "address",
+                "internalType": "address"
+            },
+            {
+                "name": "recipients",
+                "type": "address[]",
+                "internalType": "address payable[]"
+            },
+            {
+                "name": "amountPerRecipient",
+                "type": "uint256",
+                "internalType": "uint256"
+            }
         ],
-        "name": "batchSendETHVariable",
         "outputs": [],
-        "stateMutability": "payable",
-        "type": "function"
+        "stateMutability": "payable"
     },
     {
-        "inputs": [
-            {"internalType": "address", "name": "token", "type": "address"},
-            {"internalType": "address[]", "name": "recipients", "type": "address[]"},
-            {"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}
+        "name": "feeBps",
+        "type": "function",
+        "inputs": [],
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint256",
+                "internalType": "uint256"
+            }
         ],
-        "name": "batchSendTokenVariable",
-        "outputs": [],
-        "stateMutability": "nonpayable",
-        "type": "function"
+        "stateMutability": "view"
+    },
+    {
+        "name": "calculateTotalCost",
+        "type": "function",
+        "inputs": [
+            {
+                "name": "totalAmount",
+                "type": "uint256",
+                "internalType": "uint256"
+            }
+        ],
+        "outputs": [
+            {
+                "name": "",
+                "type": "uint256",
+                "internalType": "uint256"
+            }
+        ],
+        "stateMutability": "view"
     }
-]"""
-)
+]
 
 ERC20_APPROVE_ABI = json.loads(
     """[
@@ -94,6 +168,21 @@ def _get_web3():
             "web3 is required for on-chain Spraay tools. "
             "Install it with: pip install langchain-spraay[onchain]"
         )
+
+
+def _get_fee_bps(contract) -> int:
+    """Read the current protocol fee (bps) from the contract, with fallback.
+
+    The fee is owner-adjustable on-chain (capped at MAX_FEE_BPS); reading it
+    live keeps the required msg.value / allowance correct if it changes.
+    """
+    try:
+        fee_bps = contract.functions.feeBps().call()
+        if isinstance(fee_bps, int) and 0 <= fee_bps <= MAX_FEE_BPS:
+            return fee_bps
+    except Exception:
+        pass
+    return PROTOCOL_FEE_BPS
 
 
 def _get_connection() -> tuple:
@@ -225,16 +314,19 @@ class SpraayBatchSendETH(BaseTool):  # type: ignore[override]
 
             checksummed = [Web3.to_checksum_address(r) for r in recipients]
             amount_wei = w3.to_wei(amount_per_recipient_eth, "ether")
-            fee = amount_wei * 30 // 10000
-            total_value = (amount_wei + fee) * len(checksummed)
+            total_wei = amount_wei * len(checksummed)
+            fee = total_wei * _get_fee_bps(contract) // 10000
+            total_value = total_wei + fee
 
-            tx = contract.functions.batchSendETH(
-                checksummed, amount_wei
+            # sprayEqual with token=address(0) is the contract's
+            # native-ETH equal path; msg.value covers total + fee.
+            tx = contract.functions.sprayEqual(
+                ZERO_ADDRESS, checksummed, amount_wei
             ).build_transaction(
                 {
                     "from": account.address,
                     "value": total_value,
-                    "nonce": w3.eth.get_transaction_count(account.address),
+                    "nonce": w3.eth.get_transaction_count(account.address, "pending"),
                     "chainId": BASE_CHAIN_ID,
                 }
             )
@@ -305,6 +397,10 @@ class SpraayBatchSendToken(BaseTool):  # type: ignore[override]
             token_addr = Web3.to_checksum_address(token_address)
             amount_raw = int(float(amount_per_recipient) * (10**token_decimals))
             total_amount = amount_raw * len(checksummed)
+            fee_units = total_amount * _get_fee_bps(contract) // 10000
+            # The contract pulls total + fee via transferFrom, so the
+            # allowance must cover both.
+            total_with_fee = total_amount + fee_units
 
             contract_address = os.environ.get(
                 "SPRAAY_CONTRACT_ADDRESS", DEFAULT_CONTRACT_ADDRESS
@@ -315,11 +411,11 @@ class SpraayBatchSendToken(BaseTool):  # type: ignore[override]
                 address=token_addr, abi=ERC20_APPROVE_ABI
             )
             approve_tx = token_contract.functions.approve(
-                Web3.to_checksum_address(contract_address), total_amount
+                Web3.to_checksum_address(contract_address), total_with_fee
             ).build_transaction(
                 {
                     "from": account.address,
-                    "nonce": w3.eth.get_transaction_count(account.address),
+                    "nonce": w3.eth.get_transaction_count(account.address, "pending"),
                     "chainId": BASE_CHAIN_ID,
                 }
             )
@@ -330,12 +426,12 @@ class SpraayBatchSendToken(BaseTool):  # type: ignore[override]
             w3.eth.wait_for_transaction_receipt(approve_hash)
 
             # Send batch
-            tx = contract.functions.batchSendToken(
+            tx = contract.functions.sprayEqual(
                 token_addr, checksummed, amount_raw
             ).build_transaction(
                 {
                     "from": account.address,
-                    "nonce": w3.eth.get_transaction_count(account.address),
+                    "nonce": w3.eth.get_transaction_count(account.address, "pending"),
                     "chainId": BASE_CHAIN_ID,
                 }
             )
@@ -402,16 +498,18 @@ class SpraayBatchSendETHVariable(BaseTool):  # type: ignore[override]
 
             checksummed = [Web3.to_checksum_address(r) for r in recipients]
             amounts_wei = [w3.to_wei(a, "ether") for a in amounts_eth]
-            fees = [a * 30 // 10000 for a in amounts_wei]
-            total_value = sum(a + f for a, f in zip(amounts_wei, fees))
+            total_wei = sum(amounts_wei)
+            fee = total_wei * _get_fee_bps(contract) // 10000
+            total_value = total_wei + fee
 
-            tx = contract.functions.batchSendETHVariable(
-                checksummed, amounts_wei
+            # sprayETH takes an array of Recipient structs: (address, amount).
+            tx = contract.functions.sprayETH(
+                list(zip(checksummed, amounts_wei))
             ).build_transaction(
                 {
                     "from": account.address,
                     "value": total_value,
-                    "nonce": w3.eth.get_transaction_count(account.address),
+                    "nonce": w3.eth.get_transaction_count(account.address, "pending"),
                     "chainId": BASE_CHAIN_ID,
                 }
             )
@@ -488,6 +586,10 @@ class SpraayBatchSendTokenVariable(BaseTool):  # type: ignore[override]
                 int(float(a) * (10**token_decimals)) for a in amounts
             ]
             total_amount = sum(amounts_raw)
+            fee_units = total_amount * _get_fee_bps(contract) // 10000
+            # The contract pulls total + fee via transferFrom, so the
+            # allowance must cover both.
+            total_with_fee = total_amount + fee_units
 
             contract_address = os.environ.get(
                 "SPRAAY_CONTRACT_ADDRESS", DEFAULT_CONTRACT_ADDRESS
@@ -498,11 +600,11 @@ class SpraayBatchSendTokenVariable(BaseTool):  # type: ignore[override]
                 address=token_addr, abi=ERC20_APPROVE_ABI
             )
             approve_tx = token_contract.functions.approve(
-                Web3.to_checksum_address(contract_address), total_amount
+                Web3.to_checksum_address(contract_address), total_with_fee
             ).build_transaction(
                 {
                     "from": account.address,
-                    "nonce": w3.eth.get_transaction_count(account.address),
+                    "nonce": w3.eth.get_transaction_count(account.address, "pending"),
                     "chainId": BASE_CHAIN_ID,
                 }
             )
@@ -513,12 +615,12 @@ class SpraayBatchSendTokenVariable(BaseTool):  # type: ignore[override]
             w3.eth.wait_for_transaction_receipt(approve_hash)
 
             # Send batch
-            tx = contract.functions.batchSendTokenVariable(
-                token_addr, checksummed, amounts_raw
+            tx = contract.functions.sprayToken(
+                token_addr, list(zip(checksummed, amounts_raw))
             ).build_transaction(
                 {
                     "from": account.address,
-                    "nonce": w3.eth.get_transaction_count(account.address),
+                    "nonce": w3.eth.get_transaction_count(account.address, "pending"),
                     "chainId": BASE_CHAIN_ID,
                 }
             )
